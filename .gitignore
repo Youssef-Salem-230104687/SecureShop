@@ -1,0 +1,9 @@
+# Python bytecode / caches
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Scratch & automated test SQLite databases (keep main secureshop.db, or regenerate via python init_db.py)
+scratch_*.db
+tests/test_*.db
+tests/coupon_race.db
