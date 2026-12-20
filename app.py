@@ -1,10 +1,12 @@
 import hmac
+import math
 import os
 import re
 import secrets
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from functools import wraps
+from contextlib import closing
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -34,15 +36,12 @@ app.config.update(
     DEBUG=True,  # [VULNERABILITY: SECURITY MISCONFIGURATION] Debug mode enabled
 )
 
-# [VULNERABILITY: CSRF] Paths exempt from CSRF protection for vulnerable API endpoints
-CSRF_EXEMPT_PATHS = [
-    "/api/",
-    "/login/debug",
-    "/login/quick",
-    "/redirect",
-    "/verify-2fa",
-    "/register/complete",
-]
+# Keep the later lab exercises isolated from the A-G CSRF changes.
+CSRF_EXEMPT_ENDPOINTS = {
+    "api_verify", "api_checkout", "api_apply_store_credit", "api_apply_coupon",
+    "api_order_confirm", "verify_2fa",
+}
+
 
 # In-memory IP tracking for brute force mitigation
 # [SECURITY-DEFENSE: Brute Force Prevention]
@@ -131,6 +130,8 @@ def admin_required(view):
     def wrapped(*args, **kwargs):
         user = current_user()
         if not user:
+            if request.path.startswith("/api/"):
+                return jsonify(error="Not authenticated"), 401
             flash("Please sign in to continue.", "warning")
             return redirect(url_for("login"))
         if user["role"] != "admin":
@@ -251,17 +252,16 @@ def eligible_coupon(conn, raw_code, user, subtotal):
     return coupon, None
 
 # [SECURITY-DEFENSE: CSRF Protection]
-# [VULNERABILITY: CSRF] API endpoints exempted from CSRF protection
+
 @app.before_request
 def csrf_protection():
     if request.method in ("POST", "PUT", "DELETE", "PATCH"):
-        # [VULNERABILITY: CSRF] Skip CSRF check for exempt API paths
-        for exempt in CSRF_EXEMPT_PATHS:
-            if request.path.startswith(exempt):
-                return  # No CSRF validation
+        # [SECURITY-DEFENSE: CSRF - Exempt only named later lab handlers]
+        if request.endpoint in CSRF_EXEMPT_ENDPOINTS:
+            return
         token = request.form.get("csrf_token", "") or request.headers.get("X-CSRFToken", "")
         expected = session.get("csrf_token", "")
-        if not token or not expected or not hmac.compare_digest(token, expected):
+        if not token or not token.isascii() or not expected or not hmac.compare_digest(token, expected):
             abort(400)
 
 # [SECURITY-DEFENSE: Security Misconfiguration Prevention]
@@ -513,15 +513,13 @@ def login():
 # [SECURITY-DEFENSE: Secure Session Management]
 # [SECURITY-DEFENSE: CSRF Protection]
 # [SECURITY-DEFENSE: Broken Access Control Prevention]
-# [VULNERABILITY: INSECURE SESSION MANAGEMENT] Incomplete session invalidation on logout
+
 @app.route("/logout", methods=["POST"])
 @login_required
 def logout():
     audit("logout", current_user()["id"])
-    # [VULNERABILITY: INSECURE SESSION MANAGEMENT] Only remove user_id; cart and csrf_token persist
-    session.pop("user_id", None)
-    session.pop("2fa_pending_user_id", None)
-    # session.clear() is NOT called - session data like cart, csrf_token remain
+    # [SECURITY-DEFENSE: Session Management - Discard all prior session state]
+    session.clear()
     flash("You have been signed out.", "success")
     return redirect(url_for("index"))
 
@@ -535,17 +533,13 @@ def profile():
     user = current_user()
     if request.method == "POST":
         try:
-            # [SECURITY-DEFENSE: Privilege Escalation Prevention - Strictly update only username and email; ignore client role/credit/verified]
+            # [SECURITY-DEFENSE: Privilege Escalation Prevention - Ignore client role and verification fields]
             username = validate_username(request.form.get("username"))
             email = validate_email(request.form.get("email"))
-            # [VULNERABILITY: BROKEN ACCESS CONTROL / PRIVILEGE ESCALATION] Accepts role and store_credit from form data
-            role = request.form.get("role")
+            # [SECURITY-DEFENSE: Privilege Escalation - Never update role through profile edits]
             credit = request.form.get("store_credit")
             with db() as conn:
-                if role and role in ("user", "admin"):
-                    # [VULNERABILITY: BROKEN ACCESS CONTROL / PRIVILEGE ESCALATION] User can set own role to admin
-                    conn.execute("UPDATE users SET username=?,email=?,role=? WHERE id=?", (username, email, role, user["id"]))
-                elif credit:
+                if credit:
                     # [VULNERABILITY: EXCESSIVE TRUST IN CLIENT-SIDE CONTROLS] Trusts client-submitted store credit
                     conn.execute("UPDATE users SET username=?,email=?,store_credit=? WHERE id=?", (username, email, float(credit), user["id"]))
                 else:
@@ -942,141 +936,118 @@ def internal_error(error):
         return jsonify({"error": str(error), "traceback": traceback.format_exc()}), 500
     return render_template("error.html", title="Something went wrong", message="Please try again in a moment."), 500
 
+# [SECURITY-DEFENSE: Authentication - Perform a password hash check even for unknown users]
+_DUMMY_HASH = generate_password_hash(secrets.token_urlsafe(32))
 
-# ═══════════════════════════════════════════════════════════════════════════════
-# VULNERABLE ENDPOINTS — Intentionally insecure for security lab exercises
-# ═══════════════════════════════════════════════════════════════════════════════
 
-# ─── CATEGORY A: SQL INJECTION ────────────────────────────────────────────────
+def authenticate_credentials(data):
+    username = data.get("username", "")
+    password = data.get("password", "")
+    if not isinstance(username, str) or not isinstance(password, str):
+        return None
+    # [SECURITY-DEFENSE: SQL Injection - Bind the username as data]
+    with closing(db()) as conn:
+        user = conn.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
+    # [SECURITY-DEFENSE: Broken Authentication - Require valid credentials and verification]
+    valid = check_password_hash(user["password_hash"] if user else _DUMMY_HASH, password)
+    if not valid or not user or not user["is_verified"] or not password:
+        return None
+    # [SECURITY-DEFENSE: Session Management - Replace pre-login state and token]
+    session.clear()
+    session["user_id"] = user["id"]
+    session["csrf_token"] = secrets.token_urlsafe(32)
+    return user
 
-# [VULNERABILITY: SQL INJECTION] Login endpoint using string formatting in SQL
+
 @app.route("/login/debug", methods=["GET", "POST"])
 def login_debug():
     if request.method == "POST":
-        username = request.form.get("username", "")
-        password = request.form.get("password", "")
-        # [VULNERABILITY: SQL INJECTION] Direct string interpolation in SQL query
-        with db() as conn:
-            query = f"SELECT * FROM users WHERE username='{username}'"
-            try:
-                user = conn.execute(query).fetchone()
-            except Exception as e:
-                # [VULNERABILITY: SECURITY MISCONFIGURATION] Leaking SQL errors
-                flash(f"Database error: {e}", "danger")
-                return render_template("login.html")
-            if user and check_password_hash(user["password_hash"], password):
-                # [VULNERABILITY: INSECURE SESSION MANAGEMENT] No session regeneration
-                # [VULNERABILITY: BROKEN AUTHENTICATION] No verification check
-                # [VULNERABILITY: BRUTE FORCE] No rate limiting
-                session["user_id"] = user["id"]
-                flash(f"Welcome back, {user['username']}!", "success")
-                # [VULNERABILITY: OPEN REDIRECT] Trusts unvalidated redirect parameter
-                redir = request.form.get("redirect_url", request.args.get("next", "/"))
-                return redirect(redir)
-            elif user:
-                flash("Invalid credentials.", "danger")
-            else:
-                # [VULNERABILITY: SQL INJECTION] If injection returns a row, authenticate
-                # Try re-executing to see if injection returned rows
-                try:
-                    result = conn.execute(query).fetchone()
-                    if result:
-                        session["user_id"] = result["id"]
-                        flash(f"Welcome back, {result['username']}!", "success")
-                        return redirect("/")
-                except Exception:
-                    pass
-                flash("Invalid credentials.", "danger")
+        user = authenticate_credentials(request.form)
+        if user:
+            flash(f"Welcome back, {user['username']}!", "success")
+            # [VULNERABILITY: OPEN REDIRECT] Category I remains a lab exercise
+            return redirect(request.form.get("redirect_url", request.args.get("next", "/")))
+        flash("Invalid credentials.", "danger")
     return render_template("login.html")
 
 
-# [VULNERABILITY: SQL INJECTION] Product search with string formatting
+# [SECURITY-DEFENSE: SQL Injection - Select only predefined sort keys in static SQL]
+def product_results(query, minimum, maximum, sort):
+    if sort not in {"name", "price", "stock", "id", "description"}:
+        return jsonify(error="Invalid sort key"), 400
+    pattern = f"%{query}%"
+    with closing(db()) as conn:
+        rows = conn.execute("""
+            SELECT * FROM products
+            WHERE (name LIKE ? OR description LIKE ?) AND price BETWEEN ? AND ?
+            ORDER BY CASE ? WHEN 'name' THEN name WHEN 'price' THEN price
+                WHEN 'stock' THEN stock WHEN 'description' THEN description
+                WHEN 'id' THEN id END, id
+        """, (pattern, pattern, minimum, maximum, sort)).fetchall()
+    return jsonify([dict(row) for row in rows])
+
+
 @app.route("/api/products/search")
 def api_product_search():
-    query = request.args.get("q", "")
-    sort = request.args.get("sort", "name")
-    # [VULNERABILITY: SQL INJECTION] Direct string interpolation in SQL
-    with db() as conn:
-        try:
-            sql = f"SELECT * FROM products WHERE name LIKE '%{query}%' OR description LIKE '%{query}%' ORDER BY {sort}"
-            rows = conn.execute(sql).fetchall()
-            return jsonify([dict(r) for r in rows])
-        except Exception as e:
-            # [VULNERABILITY: SECURITY MISCONFIGURATION] SQL error leakage
-            return jsonify({"error": str(e), "query": sql}), 500
+    return product_results(request.args.get("q", ""), 0, math.inf, request.args.get("sort", "name"))
 
 
-# [VULNERABILITY: SQL INJECTION] Admin user search with string formatting
 @app.route("/api/admin/users/search")
+@admin_required
 def api_admin_user_search():
-    # [VULNERABILITY: BROKEN ACCESS CONTROL] No admin authorization check
-    query = request.args.get("q", "")
-    with db() as conn:
-        try:
-            # [VULNERABILITY: SQL INJECTION] Direct string interpolation
-            sql = f"SELECT id, username, email, role, is_verified, store_credit FROM users WHERE username LIKE '%{query}%' OR email LIKE '%{query}%'"
-            rows = conn.execute(sql).fetchall()
-            return jsonify([dict(r) for r in rows])
-        except Exception as e:
-            return jsonify({"error": str(e)}), 500
+    # [SECURITY-DEFENSE: SQL Injection - Bind both search patterns]
+    pattern = "%" + request.args.get("q", "") + "%"
+    with closing(db()) as conn:
+        rows = conn.execute("""
+            SELECT id, username, email, role, is_verified, store_credit FROM users
+            WHERE username LIKE ? OR email LIKE ?
+        """, (pattern, pattern)).fetchall()
+    return jsonify([dict(row) for row in rows])
 
 
-# [VULNERABILITY: SQL INJECTION] Product filter with injectable ORDER BY
 @app.route("/api/products/filter")
 def api_product_filter():
-    category = request.args.get("category", "")
-    min_price = request.args.get("min_price", "0")
-    max_price = request.args.get("max_price", "999999")
-    order_by = request.args.get("order_by", "name")
-    with db() as conn:
-        try:
-            # [VULNERABILITY: SQL INJECTION] String formatting in WHERE and ORDER BY
-            sql = f"SELECT * FROM products WHERE price >= {min_price} AND price <= {max_price} ORDER BY {order_by}"
-            rows = conn.execute(sql).fetchall()
-            return jsonify([dict(r) for r in rows])
-        except Exception as e:
-            return jsonify({"error": str(e), "sql": sql}), 500
+    # [SECURITY-DEFENSE: SQL Injection - Parse finite bounds before binding]
+    try:
+        low = float(request.args.get("min_price", "0"))
+        high = float(request.args.get("max_price", "999999"))
+        if not math.isfinite(low) or not math.isfinite(high) or low > high:
+            raise ValueError
+    except ValueError:
+        return jsonify(error="Invalid price range"), 400
+    return product_results("", low, high, request.args.get("order_by", "name"))
 
 
-# ─── CATEGORY B: XSS (handled via template changes + reflected endpoint) ─────
-
-# [VULNERABILITY: REFLECTED XSS] Renders user input directly in response
 @app.route("/api/search/preview")
 def api_search_preview():
-    q = request.args.get("q", "")
-    # [VULNERABILITY: REFLECTED XSS] User input rendered as raw HTML
-    html = f"""
-    <html><body>
-    <h2>Search Results for: {q}</h2>
-    <p>No results found for your query.</p>
-    <a href="/products?q={q}">Try the full catalogue</a>
-    </body></html>
-    """
-    return html
+    # [SECURITY-DEFENSE: XSS - Escape text and encode the link with url_for]
+    return render_template_string("""
+        {% extends 'base.html' %}
+        {% block content %}
+        <h2>Search Results for: {{ q }}</h2>
+        <p>No results found for your query.</p>
+        <a href="{{ url_for('products', q=q) }}">Try the full catalogue</a>
+        {% endblock %}
+    """, q=request.args.get("q", ""))
 
 
-# ─── CATEGORY C: CSRF (handled via CSRF_EXEMPT_PATHS above) ──────────────────
-
-# [VULNERABILITY: CSRF] Profile update without CSRF protection
 @app.route("/api/profile/update", methods=["POST"])
 def api_profile_update():
-    # [VULNERABILITY: CSRF] No CSRF token validation (exempt path)
-    # [VULNERABILITY: BROKEN AUTHENTICATION] Only checks session user_id
-    user_id = session.get("user_id")
-    if not user_id:
-        return jsonify({"error": "Not authenticated"}), 401
+    # [SECURITY-DEFENSE: Access Control - Resolve the authenticated profile]
+    user = current_user()
+    if not user:
+        return jsonify(error="Not authenticated"), 401
+    user_id = user["id"]
     username = request.form.get("username", "")
     email = request.form.get("email", "")
-    with db() as conn:
+    with closing(db()) as conn:
         conn.execute("UPDATE users SET username=?,email=? WHERE id=?", (username, email, user_id))
         conn.commit()
     return jsonify({"success": True})
 
 
-# [VULNERABILITY: CSRF] Cart add without CSRF protection
 @app.route("/api/cart/add", methods=["POST"])
 def api_cart_add():
-    # [VULNERABILITY: CSRF] No CSRF token validation
     try:
         pid = request.form.get("product_id", type=int) or int(request.json.get("product_id", 0) if request.is_json else 0)
         qty = request.form.get("quantity", type=int) or int(request.json.get("quantity", 1) if request.is_json else 1)
@@ -1090,12 +1061,22 @@ def api_cart_add():
 
 # ─── CATEGORY D: IDOR ────────────────────────────────────────────────────────
 
-# [VULNERABILITY: IDOR] Order details without ownership verification
+# [SECURITY-DEFENSE: IDOR - Require an authenticated owner for object APIs]
+def owner_required(view):
+    @wraps(view)
+    def wrapped(*args, **kwargs):
+        user = current_user()
+        if not user:
+            return jsonify(error="Not authenticated"), 401
+        return view(*args, owner_id=user["id"], **kwargs)
+    return wrapped
+
+
 @app.route("/api/orders/<int:order_id>")
-def api_order_detail(order_id):
-    # [VULNERABILITY: IDOR] No authentication or ownership check
-    with db() as conn:
-        order = conn.execute("SELECT orders.*,users.username,users.email FROM orders JOIN users ON users.id=orders.user_id WHERE orders.id=?", (order_id,)).fetchone()
+@owner_required
+def api_order_detail(order_id, owner_id):
+    with closing(db()) as conn:
+        order = conn.execute("SELECT orders.*,users.username,users.email FROM orders JOIN users ON users.id=orders.user_id WHERE orders.id=? AND orders.user_id=?", (order_id, owner_id)).fetchone()
         if not order:
             return jsonify({"error": "Order not found"}), 404
         items = conn.execute("SELECT oi.*,p.name FROM order_items oi JOIN products p ON p.id=oi.product_id WHERE oi.order_id=?", (order_id,)).fetchall()
@@ -1105,29 +1086,31 @@ def api_order_detail(order_id):
     })
 
 
-# [VULNERABILITY: IDOR] User profile without authentication
 @app.route("/api/users/<int:user_id>/profile")
-def api_user_profile(user_id):
-    # [VULNERABILITY: IDOR] No authentication check; direct object reference
-    with db() as conn:
-        user = conn.execute("SELECT id, username, email, role, is_verified, store_credit FROM users WHERE id=?", (user_id,)).fetchone()
+@owner_required
+def api_user_profile(user_id, owner_id):
+    if user_id != owner_id:
+        return jsonify(error="User not found"), 404
+    with closing(db()) as conn:
+        user = conn.execute("SELECT id, username, email, role, is_verified, store_credit FROM users WHERE id=?", (owner_id,)).fetchone()
     if not user:
         return jsonify({"error": "User not found"}), 404
-    # [VULNERABILITY: IDOR] Exposes sensitive user information
+
     return jsonify(dict(user))
 
 
-# [VULNERABILITY: IDOR] Cancel order without ownership check
 @app.route("/api/orders/<int:order_id>/cancel", methods=["POST"])
-def api_order_cancel(order_id):
-    # [VULNERABILITY: IDOR] No ownership verification
-    # [VULNERABILITY: CSRF] No CSRF protection
-    with db() as conn:
-        order = conn.execute("SELECT * FROM orders WHERE id=?", (order_id,)).fetchone()
+@owner_required
+def api_order_cancel(order_id, owner_id):
+    # [SECURITY-DEFENSE: IDOR - Scope both lookup and cancellation to the owner]
+    with closing(db()) as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        order = conn.execute("SELECT * FROM orders WHERE id=? AND user_id=?", (order_id, owner_id)).fetchone()
         if not order:
-            return jsonify({"error": "Order not found"}), 404
-        conn.execute("UPDATE orders SET status='cancelled' WHERE id=?", (order_id,))
-        # Refund store credit to the order owner
+            return jsonify(error="Order not found"), 404
+        if order["status"] == "cancelled":
+            return jsonify(error="Already cancelled"), 409
+        conn.execute("UPDATE orders SET status='cancelled' WHERE id=? AND user_id=?", (order_id, owner_id))
         conn.execute("UPDATE users SET store_credit=store_credit+? WHERE id=?", (order["total_amount"], order["user_id"]))
         conn.commit()
     return jsonify({"success": True, "message": "Order cancelled and credit refunded"})
@@ -1135,80 +1118,49 @@ def api_order_cancel(order_id):
 
 # ─── CATEGORY E: BROKEN AUTHENTICATION ───────────────────────────────────────
 
-# [VULNERABILITY: BROKEN AUTHENTICATION] Login without password verification
 @app.route("/login/quick", methods=["POST"])
 def login_quick():
-    username = request.form.get("username", "")
-    # [VULNERABILITY: BROKEN AUTHENTICATION] No password check at all
-    with db() as conn:
-        user = conn.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
-    if user:
-        # [VULNERABILITY: BROKEN AUTHENTICATION] No verification status check
-        # [VULNERABILITY: INSECURE SESSION MANAGEMENT] No session regeneration
-        session["user_id"] = user["id"]
-        return jsonify({"success": True, "user": user["username"]})
-    return jsonify({"error": "User not found"}), 404
+    user = authenticate_credentials(request.form)
+    if not user:
+        return jsonify(error="Invalid credentials"), 401
+    return jsonify(success=True, user=user["username"])
 
 
-# [VULNERABILITY: BROKEN AUTHENTICATION] JSON login with no rate limiting
 @app.route("/api/login", methods=["POST"])
 def api_login():
-    data = request.get_json(silent=True) or {}
-    username = data.get("username", "")
-    password = data.get("password", "")
-    # [VULNERABILITY: BRUTE FORCE] No rate limiting at all
-    # [VULNERABILITY: BROKEN AUTHENTICATION] No account lockout check
-    with db() as conn:
-        user = conn.execute("SELECT * FROM users WHERE username=?", (username,)).fetchone()
-    if user and check_password_hash(user["password_hash"], password):
-        # [VULNERABILITY: BROKEN AUTHENTICATION] No verification check
-        session["user_id"] = user["id"]
-        return jsonify({"success": True, "user_id": user["id"], "role": user["role"]})
-    # [VULNERABILITY: BROKEN AUTHENTICATION] Different errors for user-not-found vs wrong-password
+    data = request.get_json(silent=True)
+    user = authenticate_credentials(data if isinstance(data, dict) else {})
+    # [SECURITY-DEFENSE: Username Enumeration - Return one failure response]
     if not user:
-        return jsonify({"error": "User not found"}), 404
-    return jsonify({"error": "Invalid password"}), 401
+        return jsonify(error="Invalid credentials"), 401
+    return jsonify(success=True, user_id=user["id"], role=user["role"])
 
 
-# ─── CATEGORY F: BROKEN ACCESS CONTROL / PRIVILEGE ESCALATION ────────────────
-
-# [VULNERABILITY: BROKEN ACCESS CONTROL] Admin endpoint checking role from query param
+# [SECURITY-DEFENSE: Access Control - Use database roles on every admin API]
 @app.route("/api/admin/users")
+@admin_required
 def api_admin_users():
-    # [VULNERABILITY: BROKEN ACCESS CONTROL] Trusts client-supplied role parameter
-    role_param = request.args.get("role", "")
-    user = current_user()
-    # [VULNERABILITY: BROKEN ACCESS CONTROL] If role=admin in query OR user is admin → allow
-    if role_param == "admin":
-        pass  # Bypass: anyone can add ?role=admin to gain access
-    elif user and user["role"] == "admin":
-        pass  # Legitimate admin
-    else:
-        return jsonify({"error": "Admin access required"}), 403
-    with db() as conn:
+    with closing(db()) as conn:
         users = conn.execute("SELECT id, username, email, role, is_verified, store_credit FROM users ORDER BY id").fetchall()
     return jsonify([dict(u) for u in users])
 
 
-# [VULNERABILITY: BROKEN ACCESS CONTROL] Admin orders without decorator
 @app.route("/api/admin/orders")
+@admin_required
 def api_admin_orders():
-    # [VULNERABILITY: BROKEN ACCESS CONTROL] No @admin_required, no role check
-    with db() as conn:
+    with closing(db()) as conn:
         orders = conn.execute("SELECT orders.*,users.username FROM orders JOIN users ON users.id=orders.user_id ORDER BY orders.id DESC").fetchall()
     return jsonify([dict(o) for o in orders])
 
 
-# [VULNERABILITY: BROKEN ACCESS CONTROL / PRIVILEGE ESCALATION] Grant admin role
 @app.route("/api/admin/grant-admin", methods=["POST"])
+@admin_required
 def api_grant_admin():
-    # [VULNERABILITY: BROKEN ACCESS CONTROL] No authentication required
-    # [VULNERABILITY: CSRF] No CSRF protection
     data = request.get_json(silent=True) or request.form
     user_id = data.get("user_id")
     if not user_id:
         return jsonify({"error": "user_id required"}), 400
-    with db() as conn:
+    with closing(db()) as conn:
         conn.execute("UPDATE users SET role='admin' WHERE id=?", (int(user_id),))
         conn.commit()
     return jsonify({"success": True, "message": f"User {user_id} is now admin"})
@@ -1216,13 +1168,7 @@ def api_grant_admin():
 
 # ─── CATEGORY G: INSECURE SESSION MANAGEMENT ─────────────────────────────────
 
-# [VULNERABILITY: INSECURE SESSION MANAGEMENT] Session data exposure
-@app.route("/api/debug/session")
-def api_debug_session():
-    # [VULNERABILITY: INSECURE SESSION MANAGEMENT] Exposes all session data
-    # [VULNERABILITY: SECURITY MISCONFIGURATION] Debug endpoint
-    return jsonify({k: str(v) for k, v in session.items()})
-
+# [SECURITY-DEFENSE: Session Exposure - No session inspection route]
 
 # ─── CATEGORY H: BRUTE FORCE (handled via /login/debug and /api/login) ───────
 # Both /login/debug and /api/login have no rate limiting (see above)
@@ -1576,10 +1522,9 @@ def register_complete():
     return redirect(return_to)
 
 
-# [VULNERABILITY: BROKEN ACCESS CONTROL] Admin product management without decorator
 @app.route("/api/admin/products", methods=["GET", "POST"])
+@admin_required
 def api_admin_products():
-    # [VULNERABILITY: BROKEN ACCESS CONTROL] No @admin_required, no role verification
     if request.method == "POST":
         data = request.get_json(silent=True) or request.form
         name = data.get("name", "")
@@ -1598,10 +1543,9 @@ def api_admin_products():
     return jsonify([dict(p) for p in products])
 
 
-# [VULNERABILITY: BROKEN ACCESS CONTROL] Admin coupon management without decorator
 @app.route("/api/admin/coupons", methods=["GET", "POST"])
+@admin_required
 def api_admin_coupons():
-    # [VULNERABILITY: BROKEN ACCESS CONTROL] No authentication required
     if request.method == "POST":
         data = request.get_json(silent=True) or request.form
         code = data.get("code", "").upper()
