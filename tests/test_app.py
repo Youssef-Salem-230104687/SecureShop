@@ -1,3 +1,4 @@
+from mfa_helper import finish_login
 import sqlite3
 import unittest
 from pathlib import Path
@@ -24,7 +25,8 @@ class SecureShopTest(unittest.TestCase):
         return self.client.post(url, data=payload, **kwargs)
 
     def login(self, username="alice", password="alice-demo-pass"):
-        return self.post("/login", {"username": username, "password": password}, follow_redirects=True)
+        self.post("/login", {"username": username, "password": password}, follow_redirects=True)
+        return finish_login(self.client)
 
     def test_catalog_search_and_empty_state(self):
         self.assertIn(b"Wireless Headphones", self.client.get("/products").data)

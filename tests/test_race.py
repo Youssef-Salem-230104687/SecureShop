@@ -1,3 +1,4 @@
+from mfa_helper import finish_login
 import sqlite3
 import threading
 import unittest
@@ -19,6 +20,7 @@ class CouponRaceTest(unittest.TestCase):
         with client.session_transaction() as state:
             token = state["csrf_token"]
         client.post("/login", data={"csrf_token": token, "username": "alice", "password": "alice-demo-pass"})
+        finish_login(client)
         with client.session_transaction() as state:
             token = state["csrf_token"]
         client.post("/cart/add", data={"csrf_token": token, "product_id": 1, "quantity": 1})

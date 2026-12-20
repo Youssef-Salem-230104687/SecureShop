@@ -1,3 +1,4 @@
+from mfa_helper import finish_login
 import hmac
 import sqlite3
 import unittest
@@ -6,7 +7,7 @@ from pathlib import Path
 
 from werkzeug.security import generate_password_hash
 
-from app import app, safe_redirect_url, check_ip_rate_limit, _login_ip_attempts
+from app import app, safe_redirect_url
 from init_db import init_db
 
 
@@ -20,7 +21,6 @@ class SecureShopSecurityTests(unittest.TestCase):
             SECRET_KEY="test-security-secret-key-32byteslong!",
         )
         self.client = app.test_client()
-        _login_ip_attempts.clear()
 
     def tearDown(self):
         if self.db_path.exists():
@@ -41,7 +41,8 @@ class SecureShopSecurityTests(unittest.TestCase):
         return self.client.post(url, data=payload, **kwargs)
 
     def login(self, username="alice", password="alice-demo-pass"):
-        return self.post_with_csrf("/login", {"username": username, "password": password}, follow_redirects=True)
+        self.post_with_csrf("/login", {"username": username, "password": password}, follow_redirects=True)
+        return finish_login(self.client)
 
     # ==========================================
     # A. SQL INJECTION (SQLi)

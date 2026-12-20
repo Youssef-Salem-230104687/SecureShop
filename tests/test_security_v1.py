@@ -1,3 +1,4 @@
+from mfa_helper import finish_login
 """Regression checks for ATTACK_GUIDE.md categories A through G."""
 import gc
 import tempfile
@@ -91,7 +92,8 @@ class SecurityV1(unittest.TestCase):
         credentials = {"username": "alice", "password": "alice-demo-pass"}
         for path, key in (("/api/login", "json"), ("/login/quick", "data"), ("/login/debug", "data")):
             self.identity()
-            self.assertIn(self.post(path, **{key: credentials}).status_code, (200, 302))
+            self.assertIn(self.post(path, **{key: credentials}).status_code, (202, 302))
+            finish_login(self.client)
             with self.client.session_transaction() as state:
                 self.assertEqual(state["user_id"], 1)
                 self.assertNotEqual(state["csrf_token"], "token")
