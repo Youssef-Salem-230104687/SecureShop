@@ -20,6 +20,11 @@ from security_middleware import request_observation
 
 BASE_DIR = Path(__file__).resolve().parent
 DB_PATH = BASE_DIR / "secureshop.db"
+LAB_ACCOUNTS = {
+    (1, "alice", "alice@example.test"),
+    (2, "admin", "admin@example.test"),
+    (3, "bob", "bob@example.test"),
+}
 UPLOAD_DIR, DEMO_DIR = BASE_DIR / "test_files", BASE_DIR / "demo_files"
 
 # [SECURITY-DEFENSE: Security Misconfiguration Prevention]
@@ -979,14 +984,18 @@ def login():
             if api:
                 return jsonify(error="Invalid credentials"), 401
             return redirect(url_for("verify", email=user["email"]))
+        destination = safe_redirect_url(data.get("redirect_url") or request.args.get("next"))
+        # [SECURITY-DEFENSE: MFA - Only verified local fixtures may sign in with a password alone]
+        if (not production and not app.config.get("CODE_SENDER")
+                and (user["id"], user["username"], user["email"]) in LAB_ACCOUNTS):
+            return complete_login(conn, user["id"], user, destination, api)
         # [SECURITY-DEFENSE: MFA - Bind pending password proof to one random challenge]
         nonce = secrets.token_urlsafe(32)
         code = f"{secrets.randbelow(1000000):06d}"
         conn.execute("INSERT INTO challenges VALUES (?,?,?,?,?,0)",
                      (nonce, user["id"], user["email"], stored_code(user["email"], code), now().timestamp()+300))
     session.clear()
-    session.update(pending=nonce, csrf_token=secrets.token_urlsafe(32),
-                   destination=safe_redirect_url(data.get("redirect_url") or request.args.get("next")))
+    session.update(pending=nonce, csrf_token=secrets.token_urlsafe(32), destination=destination)
     deliver(user["email"], code)
     if api:
         return jsonify(requires_2fa=True, csrf_token=session["csrf_token"]), 202
@@ -1055,16 +1064,21 @@ def verify_2fa():
             flash("Invalid code.", "danger")
             return render_template("verify.html", second_factor=True), 401
         conn.execute("DELETE FROM challenges WHERE nonce=?", (nonce,))
-        conn.execute("DELETE FROM attempts WHERE (kind='login' AND subject=?) OR (kind='otp' AND subject=?)",
-                     (row["username"], row["uid"]))
-        conn.execute("UPDATE users SET failed_attempts=0,locked_until=NULL,last_login_ip=? WHERE id=?",
-                     (request.remote_addr, row["uid"]))
-    destination = session.get("destination", "/")
+        return complete_login(conn, row["uid"], row, session.get("destination", "/"), request.is_json)
+
+
+def complete_login(conn, uid, row, destination, api):
+    conn.execute("DELETE FROM attempts WHERE (kind='login' AND subject=?) OR (kind='otp' AND subject=?)",
+                 (row["username"], uid))
+    conn.execute("UPDATE users SET failed_attempts=0,locked_until=NULL,last_login_ip=? WHERE id=?",
+                 (request.remote_addr, uid))
+    conn.commit()
+    # [SECURITY-DEFENSE: Session fixation - Rotate session state after successful authentication]
     session.clear()
-    session.update(user_id=row["uid"], csrf_token=secrets.token_urlsafe(32))
-    audit("login", row["uid"])
-    if request.is_json:
-        return jsonify(success=True, user_id=row["uid"], user=row["username"], role=row["role"], csrf_token=session["csrf_token"])
+    session.update(user_id=uid, csrf_token=secrets.token_urlsafe(32))
+    audit("login", uid)
+    if api:
+        return jsonify(success=True, user_id=uid, user=row["username"], role=row["role"], csrf_token=session["csrf_token"])
     flash(f"Welcome back, {row['username']}!", "success")
     return redirect(safe_redirect_url(destination))
 

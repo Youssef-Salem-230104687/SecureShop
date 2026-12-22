@@ -25,8 +25,16 @@ class SecureShopTest(unittest.TestCase):
         return self.client.post(url, data=payload, **kwargs)
 
     def login(self, username="alice", password="alice-demo-pass"):
-        self.post("/login", {"username": username, "password": password}, follow_redirects=True)
-        return finish_login(self.client)
+        return self.post("/login", {"username": username, "password": password}, follow_redirects=True)
+
+    def test_local_seed_accounts_sign_in_without_code(self):
+        for uid, username, password in ((1, "alice", "alice-demo-pass"), (2, "admin", "admin123secure"),
+                                        (3, "bob", "bob123secure")):
+            self.client = app.test_client()
+            self.login(username, password)
+            with self.client.session_transaction() as state:
+                self.assertEqual(state["user_id"], uid)
+                self.assertNotIn("pending", state)
 
     def test_catalog_search_and_empty_state(self):
         self.assertIn(b"Wireless Headphones", self.client.get("/products").data)
@@ -41,7 +49,8 @@ class SecureShopTest(unittest.TestCase):
         self.assertIn(":", stored)
         response = self.post("/verify", {"email": "new@example.test", "code": code}, follow_redirects=True)
         self.assertIn(b"You can now sign in", response.data)
-        self.assertIn(b"Welcome back, new-user", self.login("new-user", "longpassword1").data)
+        self.login("new-user", "longpassword1")
+        self.assertIn(b"Welcome back, new-user", finish_login(self.client).data)
 
     def test_checkout_uses_server_prices_credit_stock_and_coupon(self):
         self.login()

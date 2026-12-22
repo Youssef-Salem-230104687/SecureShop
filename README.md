@@ -25,6 +25,8 @@ To reset the database to its clean seeded state at any time, run `python init_db
 
 ### Test Accounts (`init_db.py`)
 
+In the local lab, these three accounts sign in with just their username and password. Production and deployments with `CODE_SENDER` configured still require a one-time code. Newly registered users still need to confirm their email and enter a code at sign-in.
+
 | Username | Email | Password | Role | Store Credit | Verified |
 |---|---|---|---|---|---|
 | `alice` | `alice@example.test` | `alice-demo-pass` | `user` | `$500.00` | Yes (`1`) |

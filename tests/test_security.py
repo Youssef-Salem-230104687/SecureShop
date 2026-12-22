@@ -1,4 +1,3 @@
-from mfa_helper import finish_login
 import hmac
 import sqlite3
 import unittest
@@ -41,8 +40,7 @@ class SecureShopSecurityTests(unittest.TestCase):
         return self.client.post(url, data=payload, **kwargs)
 
     def login(self, username="alice", password="alice-demo-pass"):
-        self.post_with_csrf("/login", {"username": username, "password": password}, follow_redirects=True)
-        return finish_login(self.client)
+        return self.post_with_csrf("/login", {"username": username, "password": password}, follow_redirects=True)
 
     # ==========================================
     # A. SQL INJECTION (SQLi)
